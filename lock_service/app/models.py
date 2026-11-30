@@ -26,6 +26,15 @@ MOVE_IN = "move_in"      # 端点 -> 首闸
 MOVE_SHIFT = "move_shift"  # 相邻闸之间
 MOVE_OUT = "move_out"    # 末闸 -> 端点
 
+# 结算流水类型（amount 带符号：正数为向付款方记支出，负数为向付款方退补）
+RAISE_EXPENSE = "raise_expense"
+DRAIN_REFUND = "drain_refund"
+CORRECTION_CREDIT = "correction_credit"
+CORRECTION_CHARGE = "correction_charge"
+
+# 未指定付款方的船、空闸操作与初始高位闸的首次回收都归值班公账
+PUBLIC_ACCOUNT = "public"
+
 # 操作在库内状态：pending / success / failure（直接以字符串存储）
 
 MAX_CHAMBERS = 4
@@ -44,11 +53,19 @@ class ShiftSetupRequest(BaseModel):
     recovers: list[int] = Field(description="各闸降水回收（非负，且少于同闸升水支出）")
     capacity: int = Field(gt=0, le=MAX_CAPACITY, description="水池上限（固定）")
     initial_water: int = Field(ge=0, description="班次起始水量（不超过上限）")
+    accounting_enabled: bool = Field(
+        default=False,
+        description="是否启用点数核算；关闭时行为与原版一致，不产生任何结算流水",
+    )
 
 
 class RegisterRequest(BaseModel):
     endpoint: Endpoint
     name: Optional[str] = None
+    payer: Optional[str] = Field(
+        default=None, min_length=1, max_length=200,
+        description="付款方标识；省略或为空表示值班公账（public）",
+    )
 
 
 class AdmitRequest(BaseModel):
@@ -68,3 +85,21 @@ class MoveOpRequest(BaseModel):
 
 class ReceiptRequest(BaseModel):
     result: ReceiptResult
+
+
+class CorrectionRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=200,
+                            description="调用方请求编号；同号异参拒绝")
+    raise_op_id: int = Field(description="要更正归属的那次成功升水操作号")
+    expected_payer: str = Field(min_length=1, max_length=200,
+                                description="预期的当前付款方，用于乐观并发校验")
+    correct_payer: str = Field(min_length=1, max_length=200,
+                               description="更正后的付款方")
+
+
+class BillCreateRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=200,
+                            description="调用方请求编号；同号异参拒绝，同参重送取回原单")
+    payer: str = Field(min_length=1, max_length=200)
+    entry_ids: list[int] = Field(min_length=1,
+                                 description="本次签收的未结流水编号；重复列出整单无效")

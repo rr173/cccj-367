@@ -1,17 +1,21 @@
 """HTTP 接口（FastAPI）。
 
 所有改变状态的请求在 Service 的全局锁内按到达次序串行生效，
-SQLite 提供重启后的持久化与原指令编号。
+SQLite 提供重启后的持久化与原指令编号。结算（回执记账、更正、账单）
+与对应的操作生效在同一事务内提交，重启后可继续核对与重试。
 """
 from __future__ import annotations
 
 import os
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .models import (
     AdmitRequest,
+    BillCreateRequest,
+    CorrectionRequest,
     LevelOpRequest,
     MoveOpRequest,
     ReceiptRequest,
@@ -24,7 +28,7 @@ from .storage import Store
 
 def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.environ.get("LOCK_DB_PATH", "data/locks.db")
-    app = FastAPI(title="梯级船闸值班服务", version="1.0.0")
+    app = FastAPI(title="梯级船闸值班服务", version="1.1.0")
     store = Store(db_path)
     service = Service(store)
     app.state.store = store
@@ -68,7 +72,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/boats")
     def register_boat(req: RegisterRequest):
-        return service.register(req.endpoint, req.name)
+        return service.register(req.endpoint, req.name, req.payer)
 
     @app.post("/admissions")
     def admit(req: AdmitRequest):
@@ -89,6 +93,31 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/operations/{op_id}/receipt")
     def receipt(op_id: int, req: ReceiptRequest):
         return service.receipt(op_id, req.result)
+
+    # ---------------- 结算 ----------------
+    @app.get("/settlement/flows")
+    def list_flows(payer: Optional[str] = None,
+                   unbilled: Optional[bool] = None,
+                   shift_id: Optional[int] = None):
+        return service.list_flows(payer=payer, unbilled=unbilled,
+                                  shift_id=shift_id)
+
+    @app.get("/settlement/bills")
+    def list_bills(payer: Optional[str] = None):
+        return service.list_bills(payer=payer)
+
+    @app.post("/settlement/bills")
+    def create_bill(req: BillCreateRequest):
+        return service.create_bill(req.request_id, req.payer, req.entry_ids)
+
+    @app.get("/settlement/bills/{bill_id}")
+    def get_bill(bill_id: int):
+        return service.get_bill(bill_id)
+
+    @app.post("/settlement/corrections")
+    def correct_raise(req: CorrectionRequest):
+        return service.correct_raise(req.request_id, req.raise_op_id,
+                                     req.expected_payer, req.correct_payer)
 
     return app
 

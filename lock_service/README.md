@@ -7,7 +7,8 @@
 2. **此刻可下发哪些操作**——换水位（升水/降水）与移船（入闸/过闸/出闸），
    每条可下发操作都通过同样的安全判定。
 
-只接受人工模拟回执，不连接真实设备。
+只接受人工模拟回执，不连接真实设备。启用核算的班次还按实际用水记点数
+流水，由参演方核对签收（见「点数结算」）。
 
 ## 运行
 
@@ -27,8 +28,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 pytest
 ```
 
-共 33 个测试：`tests/test_safety.py` 覆盖纯领域判定，`tests/test_api.py`
-覆盖 HTTP 全流程、回执幂等/冲突、重启持久化与并发串行化。
+共 78 个测试：`tests/test_safety.py` 覆盖纯领域判定，`tests/test_api.py`
+覆盖 HTTP 全流程、回执幂等/冲突、重启持久化与并发串行化，
+`tests/test_settlement.py` 覆盖点数结算的记账、回收、更正、签收、
+重置与重启边界。
 
 ## 规则摘要
 
@@ -83,6 +86,11 @@ pytest
 | POST | `/operations/move` | 移船 `{src, dst, boat_id}`，位置 `-1`=上游端、`N`=下游端、`0..N-1`=闸 |
 | GET | `/operations/{op_id}` | 查询单条操作（含状态与占用闸室） |
 | POST | `/operations/{op_id}/receipt` | 人工回执 `{result}`，`result` 为 `success`/`failure` |
+| GET | `/settlement/flows` | 查流水，可选 `payer`、`unbilled=true`、`shift_id` |
+| POST | `/settlement/corrections` | 更正某次升水的付款方 `{request_id, raise_op_id, expected_payer, correct_payer}` |
+| GET | `/settlement/bills` | 查账单，可选 `payer` |
+| POST | `/settlement/bills` | 签收账单 `{request_id, payer, entry_ids}` |
+| GET | `/settlement/bills/{bill_id}` | 按单号取回原明细与净额 |
 
 ### `/status` 关键字段
 
@@ -152,3 +160,78 @@ app/
   main.py      FastAPI 路由
 tests/         单元与端到端测试
 ```
+
+## 点数结算
+
+启用核算的班次（`/shift/setup` 时 `accounting_enabled: true`）在回执生效的
+同一事务里记账，每单位水一个点数。未启用核算的班次与旧班次不产生任何流水，
+历史回执也不补记。
+
+### 付款方
+
+- 登记船时用 `payer` 指定付款方；省略、为空或空白则归值班公账 `"public"`。
+- 空闸操作（闸内无船）归 `"public"`。
+- 付款方只影响记账，**不参与**原有的通行准入与安全判定。
+
+### 流水
+
+每条流水含 `flow_id`、`shift_id`、`chamber`、`op_id`（对应回执）、
+`source_raise_op_id`、`counter_op_id`、`payer` 与带符号 `amount`
+（正数支出、负数退补）。
+
+| kind | 触发 | amount | payer |
+| --- | --- | --- | --- |
+| `raise_expense` | 升水**首次**确认成功 | `+cost` | 当时闸内船的付款方，空闸为 `public` |
+| `drain_refund` | 该闸**首次**成功降水 | `-实际回收量` | 上次升水的付款方（即使船已离开） |
+| `correction_credit` | 更正 | `-应转移额` | 旧付款方 |
+| `correction_charge` | 更正 | `+应转移额` | 新付款方 |
+
+- **满池溢出不计**：实际回收量 = `min(recover, capacity - 降水前水量)`。
+- **初始高位闸**：班次初始就是高位的闸，首次降水回收归 `public`。
+- **一次升水对应一次回收**：升水打开该闸的回收周期，其后第一次成功降水
+  按上述规则退补；该次升水累计回收不超过其 `cost`。
+- 未决、失败或重送的回执都不新增流水；成功回执重送返回
+  `already_confirmed` 且不重复记账。
+
+### 更正归属
+
+```
+POST /settlement/corrections
+{"request_id": "corr-1", "raise_op_id": 7,
+ "expected_payer": "alice", "correct_payer": "bob"}
+```
+
+- `expected_payer` 必须等于该次升水**当前**的付款方，否则 409；
+  这用于防止覆盖他人的并发更正。
+- 应转移额 = `max(0, cost - 已记回收)`。分别向旧方记 `-transfer`、
+  向新方记 `+transfer`；`transfer` 为 0 时只改归属、不转账。
+- 原流水与已签收账单**保持原样**；之后才发生的降水回收归更正后的付款方。
+- 同一 `request_id` 重试返回原结果且不再转账；同号异参 409。
+- 班次重置后仍可更正过去的升水，只要该升水在核算下已记流水。
+
+### 账单签收
+
+```
+GET  /settlement/flows?payer=alice&unbilled=true
+POST /settlement/bills
+{"request_id": "bill-1", "payer": "alice", "entry_ids": [3, 5]}
+GET  /settlement/bills/1
+```
+
+- 只签收付款方**自己的**未结流水；净额 = 所提交流水 `amount` 之和。
+- 提交范围里若有一条已结单、重复列出或不属于该付款方，**整张账单不生效**
+  （分别 409/409/409，未知流水 404），不会出现部分结单。
+- 签收后这些流水不再出现在 `unbilled=true` 结果中，后来到的流水留给下次
+  结算。
+- 重复发送同一签收请求（同 `request_id` 同参数）取回**原单**；同号异参 409。
+
+### 并发、重置与重启
+
+- 回执、更正、签收与重置都在服务内同一把锁中按到达次序串行生效；
+  回执生效与对应流水、账单写入 SQLite 的同一事务提交，因此每张账单与
+  流水都对应一个可解释的生效顺序。
+- 服务重启后从库中重建确认态；已记流水、账单与请求编号均可继续查询与
+  幂等重试。
+- 班次重置会结束旧班次：清空配置/船与未决操作，但**保留历史流水与账单**，
+  过去的升水仍可更正；旧班次未发生的降水回收随班次结束，不会记到新班次。
+- 核算班次的操作编号（`op_id`）跨班次、跨重启都不复用。
