@@ -1,4 +1,4 @@
-"""业务服务：确认态缓存、串行化、安全接纳/下发/回执，以及结算。"""
+"""业务服务：确认态缓存、串行化、安全接纳/下发/回执，结算与分闸值守。"""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,9 @@ from .models import (
     DRAIN,
     DRAIN_REFUND,
     DOWNSTREAM,
+    HANDOVER_ACCEPTED,
+    HANDOVER_PROPOSED,
+    HANDOVER_REJECTED,
     HIGH,
     LOW,
     MAX_ACTIVE_BOATS,
@@ -34,6 +37,14 @@ class Conflict(Exception):
 
 class NotFound(Exception):
     """资源不存在（404）。"""
+
+
+class Unauthorized(Exception):
+    """启用分闸值守但请求未携带已确认调用人身份（401）。"""
+
+
+class Forbidden(Exception):
+    """调用人身份无权执行该动作（403）。"""
 
 
 def _params(spec: dict) -> str:
@@ -63,6 +74,11 @@ class Service:
     def accounting(self) -> bool:
         return bool(self.cfg_payload
                     and self.cfg_payload.get("accounting_enabled"))
+
+    @property
+    def duty_enabled(self) -> bool:
+        return bool(self.cfg_payload
+                    and self.cfg_payload.get("duty_enabled"))
 
     def _rebuild_confirmed(self) -> None:
         cfg = self.cfg_payload
@@ -110,7 +126,6 @@ class Service:
     def _pending(self) -> list[dict]:
         return [{k: v for k, v in op.items() if k not in ("status", "result")}
                 for op in self.operations if op["status"] == "pending"]
-
     def _boat(self, boat_id: int) -> Optional[dict]:
         return next((b for b in self.boats if b["id"] == boat_id), None)
 
@@ -128,6 +143,9 @@ class Service:
             initial_high = [i for i, lvl in
                             enumerate(payload["initial_levels"]) if lvl == HIGH]
             sid = self.store.start_shift(payload, initial_high)
+            if payload.get("duty_enabled"):
+                self.store.save_duty_setup(
+                    sid, payload["operators"], payload["chamber_operators"])
             self.shift_id = sid
             self.cfg_payload = payload
             self.boats = []
@@ -231,6 +249,10 @@ class Service:
 
     def issue_level(self, chamber: int, action: str) -> dict:
         with self.lock:
+            if self.duty_enabled:
+                raise Conflict(
+                    "duty watch is enabled: submit a duty request and get "
+                    "signatures first, then issue via /duty/requests/{id}/issue")
             cfg = self._config()
             if not (0 <= chamber < cfg.n):
                 raise Conflict("chamber out of range")
@@ -240,10 +262,14 @@ class Service:
 
     def issue_move(self, src: int, dst: int, boat_id: int) -> dict:
         with self.lock:
+            if self.duty_enabled:
+                raise Conflict(
+                    "duty watch is enabled: submit a duty request and get "
+                    "signatures first, then issue via /duty/requests/{id}/issue")
             op = self._build_move_op(src, dst, boat_id)
             return self._issue(op)
 
-    def _issue(self, op: dict) -> dict:
+    def _issue(self, op: dict, receipt_owner: Optional[str] = None) -> dict:
         snap = self._snap()
         pending = self._pending()
         reason = safety.validate_issuance(snap, pending, op)
@@ -254,7 +280,8 @@ class Service:
                 "operation rejected: some outcome of pending operations "
                 "could make full passage impossible"
             )
-        op_id = self.store.insert_operation(op, self.shift_id)
+        op_id = self.store.insert_operation(op, self.shift_id,
+                                            receipt_owner=receipt_owner)
         stored = self.store.get_operation(op_id)
         self.operations.append(stored)
         return stored
@@ -262,13 +289,25 @@ class Service:
     # ------------------------------------------------------------------
     # 回执
     # ------------------------------------------------------------------
-    def receipt(self, op_id: int, result: str) -> dict:
+    def receipt(self, op_id: int, result: str,
+                operator: Optional[str] = None) -> dict:
         with self.lock:
             op = self.store.get_operation(op_id)
             if op is None:
                 raise NotFound("operation not found")
+            if self.duty_enabled:
+                # 启用值守的班次：回执只接受该指令的负责人提交
+                self._require_operator(operator)
+                if op.get("receipt_owner") != operator:
+                    raise Forbidden(
+                        f"only the receipt owner '{op.get('receipt_owner')}' "
+                        f"may confirm this operation")
             if op["status"] == "abandoned":
                 raise Conflict("operation belongs to a closed shift")
+            if op.get("shift_id") is not None \
+                    and op["shift_id"] != self.shift_id:
+                # 重配开班后，旧班次未决指令不得在新班次回执
+                raise Conflict("operation belongs to a previous shift")
             if op["status"] != "pending":
                 if op["status"] == result:
                     return {"op_id": op_id, "effect": "already_confirmed",
@@ -414,6 +453,398 @@ class Service:
         for k, b in enumerate(self.boats):
             if b["id"] == boat_id:
                 self.boats[k] = fresh
+
+    # ==================================================================
+    # 分闸值守：开班登记、申请、签署、下发、交接
+    #
+    # 所有写动作仍在全局锁内按到达次序串行生效，全部状态落 SQLite；
+    # 申请、签署与交接单都带 shift_id，班次结束后旧班次数据不再生效。
+    # ==================================================================
+    def _require_duty(self) -> None:
+        self._config()
+        if not self.duty_enabled:
+            raise Conflict(
+                "duty watch is not enabled for this shift; use the direct "
+                "operation endpoints instead")
+
+    def _require_operator(self, operator: Optional[str]) -> str:
+        if not operator or not operator.strip():
+            raise Unauthorized(
+                "missing confirmed operator identity (X-Operator header)")
+        operator = operator.strip()
+        registered = set(self.store.list_duty_operators(self.shift_id))
+        if operator not in registered:
+            raise Forbidden(
+                f"'{operator}' is not a registered duty operator of this shift")
+        return operator
+
+    def _chamber_guardian(self, chamber: int) -> str:
+        guardian = self.store.get_duty_assignment(self.shift_id, chamber)
+        if guardian is None:  # 开班数据完整时不会发生
+            raise Conflict(f"chamber {chamber} has no duty operator")
+        return guardian
+
+    def _guarded_chambers(self, operator: str) -> list[int]:
+        return [a["chamber"] for a in
+                self.store.list_duty_assignments(self.shift_id)
+                if a["operator"] == operator]
+
+    @staticmethod
+    def _affected_chambers(op: dict) -> list[int]:
+        """申请所涉闸室：跨闸移船看两闸，进出端只看端闸。"""
+        return sorted(safety.op_locks(op))
+
+    # ---------------- 开班值守查询 ----------------
+    def duty_status(self, operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            pending = [self._duty_op_view(o) for o in self.operations
+                       if o["status"] == "pending"]
+            return {
+                "shift_id": self.shift_id,
+                "operator": who,
+                "operators": self.store.list_duty_operators(self.shift_id),
+                "assignments": self.store.list_duty_assignments(self.shift_id),
+                "my_chambers": self._guarded_chambers(who),
+                "pending_operations": pending,
+            }
+
+    # ---------------- 操作申请 ----------------
+    def create_duty_request(self, spec: dict,
+                            operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            if spec["kind"] == "level":
+                if spec.get("chamber") is None or spec.get("action") is None:
+                    raise Conflict("level request requires chamber and action")
+                if spec.get("src") is not None or spec.get("dst") is not None \
+                        or spec.get("boat_id") is not None:
+                    raise Conflict("level request must not carry move fields")
+                op = {"type": spec["action"], "chamber": spec["chamber"],
+                      "src": None, "dst": None, "boat_id": None}
+            else:
+                if spec.get("src") is None or spec.get("dst") is None \
+                        or spec.get("boat_id") is None:
+                    raise Conflict(
+                        "move request requires src, dst and boat_id")
+                if spec.get("chamber") is not None or \
+                        spec.get("action") is not None:
+                    raise Conflict("move request must not carry level fields")
+                # 复用原有移船构造校验（范围、船位、方向、类型）
+                op = self._build_move_op(spec["src"], spec["dst"],
+                                         spec["boat_id"])
+            affected = self._affected_chambers(op)
+            cfg = self._config()
+            if any(not (0 <= c < cfg.n) for c in affected):
+                raise Conflict("affected chamber out of range")
+            req_id = self.store.insert_op_request(
+                self.shift_id, op, affected, who)
+            return self._duty_request_view(self.store.get_op_request(req_id))
+
+    def sign_duty_request(self, req_id: int,
+                          operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            req = self._get_shift_request(req_id)
+            if req["status"] != "open":
+                raise Conflict(
+                    f"request is already {req['status']}; its instruction "
+                    "cannot be re-signed")
+            mine = set(self._guarded_chambers(who))
+            targets = [c for c in req["affected_chambers"] if c in mine]
+            if not targets:
+                raise Forbidden(
+                    "you are not currently guarding any chamber affected by "
+                    "this request")
+            added = []
+            for chamber in targets:
+                if self.store.upsert_signature(
+                        req_id, self.shift_id, chamber, who):
+                    added.append(chamber)
+            return self._duty_request_view(
+                self.store.get_op_request(req_id),
+                extra={"newly_signed_chambers": sorted(added)})
+
+    def issue_duty_request(self, req_id: int,
+                           operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            req = self._get_shift_request(req_id)
+
+            # 已下发：原下发人重送同一申请，取回原指令编号；他人拒绝
+            if req["status"] == "issued":
+                if req["issued_by"] != who:
+                    raise Forbidden(
+                        f"request was already issued by '{req['issued_by']}'")
+                op = self.store.get_operation(req["issued_op_id"])
+                if op is None:  # pragma: no cover - 数据一致时不会发生
+                    raise NotFound("original operation no longer exists")
+                return {**self._duty_request_view(req),
+                        "op_id": op["op_id"], "effect": "already_issued",
+                        "operation": self._duty_op_view(op)}
+
+            # 当前须负责至少一所涉闸室
+            mine = set(self._guarded_chambers(who))
+            if not mine.intersection(req["affected_chambers"]):
+                raise Forbidden(
+                    "only an operator currently guarding an affected chamber "
+                    "may request issuance")
+
+            # 逐闸核对当时仍有效的签署
+            missing, stale = [], []
+            for chamber in req["affected_chambers"]:
+                sig = next((s for s in self.store.list_signatures(req_id)
+                            if s["chamber"] == chamber), None)
+                guardian = self._chamber_guardian(chamber)
+                if sig is None:
+                    missing.append(chamber)
+                elif sig["operator"] != guardian:
+                    stale.append({"chamber": chamber,
+                                  "signed_by": sig["operator"],
+                                  "current_guardian": guardian})
+            if missing or stale:
+                raise Conflict(
+                    "valid signatures missing for affected chambers: "
+                    f"unsigned={missing}, re_sign_needed={stale}")
+
+            # 原有准入条件（本地前置 + 全分支安全判定 + 水量预留）
+            payload = req["payload"]
+            snap = self._snap()
+            pending = self._pending()
+            reason = safety.validate_issuance(snap, pending, payload)
+            if reason is not None:
+                raise Conflict(reason)
+            if not safety.safe_to_issue(snap, pending, payload):
+                raise Conflict(
+                    "operation rejected: some outcome of pending operations "
+                    "could make full passage impossible"
+                )
+            # 校验通过后，指令落盘与申请转已下发在同一事务提交
+            op_id = self.store.insert_operation_and_issue(
+                payload, self.shift_id, who, req_id, who)
+            stored = self.store.get_operation(op_id)
+            self.operations.append(stored)
+            return {**self._duty_request_view(
+                       self.store.get_op_request(req_id)),
+                    "op_id": op_id, "effect": "issued",
+                    "operation": self._duty_op_view(stored)}
+
+    def get_duty_request_view(self, req_id: int,
+                              operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            self._require_operator(operator)
+            return self._duty_request_view(self._get_shift_request(req_id))
+
+    def list_duty_requests(self, operator: Optional[str]) -> list[dict]:
+        with self.lock:
+            self._require_duty()
+            self._require_operator(operator)
+            return [self._duty_request_view(r)
+                    for r in self.store.list_op_requests(self.shift_id)]
+
+    def _get_shift_request(self, req_id: int) -> dict:
+        req = self.store.get_op_request(req_id)
+        if req is None or req["shift_id"] != self.shift_id:
+            raise NotFound("duty request not found in current shift")
+        return req
+
+    def _duty_request_view(self, req: dict,
+                           extra: Optional[dict] = None) -> dict:
+        signatures = self.store.list_signatures(req["req_id"])
+        history = self.store.list_all_signatures(req["req_id"])
+        validity = []
+        for chamber in req["affected_chambers"]:
+            sig = next((s for s in signatures if s["chamber"] == chamber), None)
+            guardian = self.store.get_duty_assignment(self.shift_id, chamber)
+            validity.append({
+                "chamber": chamber,
+                "current_guardian": guardian,
+                "signed_by": sig["operator"] if sig else None,
+                "valid": bool(sig and sig["operator"] == guardian),
+            })
+        view = {
+            "req_id": req["req_id"],
+            "shift_id": req["shift_id"],
+            "request": req["payload"],
+            "affected_chambers": req["affected_chambers"],
+            "status": req["status"],
+            "created_by": req["created_by"],
+            "issued_op_id": req["issued_op_id"],
+            "issued_by": req["issued_by"],
+            "signatures": signatures,
+            "signature_history": history,
+            "signature_validity": validity,
+            "all_signatures_valid": all(v["valid"] for v in validity),
+        }
+        if extra:
+            view.update(extra)
+        return view
+
+    def _duty_op_view(self, op: dict) -> dict:
+        return {**op, "locks": safety.op_locks(op)}
+
+    # ---------------- 交接单 ----------------
+    def _related_pending(self, chambers: list[int]) -> list[dict]:
+        """涉及这些闸的全部未决指令（同一条跨闸指令只出现一次）。"""
+        chamber_set = set(chambers)
+        out = [op for op in self.operations
+               if op["status"] == "pending"
+               and chamber_set.intersection(safety.op_locks(op))]
+        return sorted(out, key=lambda o: o["op_id"])
+
+    def _pending_snapshot(self, chambers: list[int]) -> list[dict]:
+        return [{"op_id": op["op_id"],
+                 "request": {k: v for k, v in op.items()
+                             if k in ("type", "chamber", "src", "dst",
+                                      "boat_id")},
+                 "locks": safety.op_locks(op),
+                 "receipt_owner": op.get("receipt_owner")}
+                for op in self._related_pending(chambers)]
+
+    def create_handover(self, to_operator: str, chambers: list[int],
+                        transfer_op_ids: list[int],
+                        operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            to_operator = to_operator.strip()
+            if to_operator == who:
+                raise Conflict("cannot hand over to yourself")
+            if to_operator not in set(
+                    self.store.list_duty_operators(self.shift_id)):
+                raise Conflict(
+                    f"'{to_operator}' is not a registered duty operator")
+            cfg = self._config()
+            chambers = sorted(set(chambers))
+            if not chambers:
+                raise Conflict("at least one chamber is required")
+            if any(not (0 <= c < cfg.n) for c in chambers):
+                raise Conflict("chamber out of range")
+            for chamber in chambers:
+                if self._chamber_guardian(chamber) != who:
+                    raise Conflict(
+                        f"chamber {chamber} is not currently guarded by you")
+
+            related = self._related_pending(chambers)
+            related_ids = {op["op_id"] for op in related}
+            if len(set(transfer_op_ids)) != len(transfer_op_ids):
+                raise Conflict("duplicate op ids in transfer list")
+            for op_id in transfer_op_ids:
+                op = next((o for o in related if o["op_id"] == op_id), None)
+                if op is None:
+                    raise Conflict(
+                        f"op {op_id} is not a pending operation related to "
+                        "the handed-over chambers")
+                if op.get("receipt_owner") != who:
+                    raise Conflict(
+                        f"op {op_id} is not among your own pending "
+                        "responsibilities and cannot be transferred")
+
+            snapshot = {
+                "chambers": chambers,
+                "pending": self._pending_snapshot(chambers),
+                "transfer_op_ids": sorted(transfer_op_ids),
+            }
+            handover_id = self.store.insert_handover(
+                self.shift_id, who, to_operator, snapshot)
+            return self._handover_view(
+                self.store.get_handover(handover_id))
+
+    def accept_handover(self, handover_id: int,
+                        operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            h = self._get_shift_handover(handover_id)
+            if h["status"] != HANDOVER_PROPOSED:
+                raise Conflict(f"handover is already {h['status']}")
+            if h["to_operator"] != who:
+                raise Forbidden(
+                    "only the designated incoming operator may accept")
+            if h["from_operator"] not in set(
+                    self.store.list_duty_operators(self.shift_id)):
+                raise Conflict(
+                    "handover invalid: outgoing operator no longer "
+                    "registered in this shift")
+
+            snap = h["snapshot"]
+            chambers = snap["chambers"]
+            # 核对 1：闸室值守未漂移（提交与接收都核对整份清单）
+            drifted = [c for c in chambers
+                       if self._chamber_guardian(c) != h["from_operator"]]
+            # 核对 2：清单所列未决指令及负责人与当前完全一致
+            current = self._pending_snapshot(chambers)
+            mismatched = current != snap["pending"]
+            # 核对 3：转交子集仍是交班员自己负责的相关未决指令
+            related_ids = {item["op_id"] for item in current}
+            bad_transfer = []
+            for op_id in snap["transfer_op_ids"]:
+                if op_id not in related_ids:
+                    bad_transfer.append(op_id)
+                    continue
+                op = next(o for o in self.operations if o["op_id"] == op_id)
+                if op.get("receipt_owner") != h["from_operator"]:
+                    bad_transfer.append(op_id)
+            if drifted or mismatched or bad_transfer:
+                self.store.reject_handover(handover_id)
+                raise Conflict(
+                    "handover list no longer matches current state; the "
+                    "whole order is rejected, please re-check and re-submit: "
+                    f"drifted_chambers={drifted}, "
+                    f"pending_mismatch={mismatched}, "
+                    f"bad_transfer={bad_transfer}")
+
+            # 整单生效：闸室归接班员，选中的指令负责人一并转走；
+            # 未选入的指令负责人保持不变（即使其已交出闸室）。
+            self.store.accept_handover(
+                shift_id=self.shift_id, handover_id=handover_id,
+                chamber_assignments=[(c, who) for c in chambers],
+                transferred_owners=[(op_id, who)
+                                    for op_id in snap["transfer_op_ids"]])
+            return self._handover_view(
+                self.store.get_handover(handover_id))
+
+    def list_my_handovers(self, operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            who = self._require_operator(operator)
+            all_h = [self._handover_view(h)
+                     for h in self.store.list_handovers(self.shift_id)]
+            return {
+                "operator": who,
+                "incoming": [h for h in all_h
+                             if h["to_operator"] == who
+                             and h["status"] == HANDOVER_PROPOSED],
+                "outgoing": [h for h in all_h
+                             if h["from_operator"] == who],
+            }
+
+    def get_handover_view(self, handover_id: int,
+                          operator: Optional[str]) -> dict:
+        with self.lock:
+            self._require_duty()
+            self._require_operator(operator)
+            return self._handover_view(
+                self._get_shift_handover(handover_id))
+
+    def _get_shift_handover(self, handover_id: int) -> dict:
+        h = self.store.get_handover(handover_id)
+        if h is None or h["shift_id"] != self.shift_id:
+            raise NotFound("handover not found in current shift")
+        return h
+
+    def _handover_view(self, h: dict) -> dict:
+        return {"handover_id": h["handover_id"],
+                "shift_id": h["shift_id"],
+                "from_operator": h["from_operator"],
+                "to_operator": h["to_operator"],
+                "status": h["status"],
+                **h["snapshot"]}
 
     # ------------------------------------------------------------------
     # 结算：查询
@@ -618,10 +1049,11 @@ class Service:
                     "reason": reason,
                 }
 
-            return {
+            view = {
                 "configured": True,
                 "shift_id": self.shift_id,
                 "accounting": {"enabled": self.accounting},
+                "duty": {"enabled": self.duty_enabled},
                 "chamber_count": cfg.n,
                 "confirmed": {
                     "water": self.water,
@@ -640,6 +1072,14 @@ class Service:
                 ],
                 "next_at_endpoint": next_view,
             }
+            if self.duty_enabled:
+                view["duty"] = {
+                    "enabled": True,
+                    "operators": self.store.list_duty_operators(self.shift_id),
+                    "assignments": self.store.list_duty_assignments(
+                        self.shift_id),
+                }
+            return view
 
     def _boat_views(self) -> list[dict]:
         out = []

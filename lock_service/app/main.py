@@ -3,32 +3,38 @@
 所有改变状态的请求在 Service 的全局锁内按到达次序串行生效，
 SQLite 提供重启后的持久化与原指令编号。结算（回执记账、更正、账单）
 与对应的操作生效在同一事务内提交，重启后可继续核对与重试。
+
+启用分闸值守的班次通过 X-Operator 请求头传入演练环境已确认的调用人
+身份；值守相关接口与该班次的回执均要求该身份。
 """
 from __future__ import annotations
 
 import os
 from typing import Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from .models import (
     AdmitRequest,
     BillCreateRequest,
     CorrectionRequest,
+    DutyRequestCreate,
+    DUTY_HEADER,
+    HandoverCreateRequest,
     LevelOpRequest,
     MoveOpRequest,
     ReceiptRequest,
     RegisterRequest,
     ShiftSetupRequest,
 )
-from .service import Conflict, NotFound, Service
+from .service import Conflict, Forbidden, NotFound, Service, Unauthorized
 from .storage import Store
 
 
 def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.environ.get("LOCK_DB_PATH", "data/locks.db")
-    app = FastAPI(title="梯级船闸值班服务", version="1.1.0")
+    app = FastAPI(title="梯级船闸值班服务", version="1.2.0")
     store = Store(db_path)
     service = Service(store)
     app.state.store = store
@@ -41,6 +47,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.exception_handler(NotFound)
     async def not_found_handler(_: Request, exc: NotFound):
         return JSONResponse(status_code=404, content={"error": str(exc)})
+
+    @app.exception_handler(Unauthorized)
+    async def unauthorized_handler(_: Request, exc: Unauthorized):
+        return JSONResponse(status_code=401, content={"error": str(exc)})
+
+    @app.exception_handler(Forbidden)
+    async def forbidden_handler(_: Request, exc: Forbidden):
+        return JSONResponse(status_code=403, content={"error": str(exc)})
 
     @app.post("/shift/setup")
     def setup(req: ShiftSetupRequest):
@@ -59,6 +73,30 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 return JSONResponse(status_code=422, content={
                     "error": "recover must be a non-negative integer smaller "
                              "than the chamber's raise cost"})
+        if req.duty_enabled:
+            if not req.operators:
+                return JSONResponse(status_code=422, content={
+                    "error": "duty-enabled shift requires at least one "
+                             "registered operator"})
+            if any(not op.strip() for op in req.operators):
+                return JSONResponse(status_code=422, content={
+                    "error": "operator identifiers must not be blank"})
+            if len(set(req.operators)) != len(req.operators):
+                return JSONResponse(status_code=422, content={
+                    "error": "duplicate operator identifiers"})
+            if len(req.chamber_operators) != n:
+                return JSONResponse(status_code=422, content={
+                    "error": "chamber_operators length must equal "
+                             "chamber_count"})
+            unknown = set(req.chamber_operators) - set(req.operators)
+            if unknown:
+                return JSONResponse(status_code=422, content={
+                    "error": f"chamber operators must come from operators; "
+                             f"unknown={sorted(unknown)}"})
+        elif req.operators or req.chamber_operators:
+            return JSONResponse(status_code=422, content={
+                "error": "operators/chamber_operators are only accepted when "
+                         "duty_enabled is true"})
         return service.setup_shift(req.model_dump())
 
     @app.post("/shift/reset")
@@ -91,8 +129,79 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return service.get_operation_view(op_id)
 
     @app.post("/operations/{op_id}/receipt")
-    def receipt(op_id: int, req: ReceiptRequest):
-        return service.receipt(op_id, req.result)
+    def receipt(op_id: int, req: ReceiptRequest,
+                x_operator: Optional[str] = Header(default=None,
+                                                    alias=DUTY_HEADER)):
+        return service.receipt(op_id, req.result, operator=x_operator)
+
+    # ---------------- 分闸值守 ----------------
+    @app.get("/duty/status")
+    def duty_status(x_operator: Optional[str] = Header(default=None,
+                                                       alias=DUTY_HEADER)):
+        return service.duty_status(x_operator)
+
+    @app.post("/duty/requests")
+    def create_duty_request(
+        req: DutyRequestCreate,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.create_duty_request(req.model_dump(exclude_none=True),
+                                           x_operator)
+
+    @app.get("/duty/requests")
+    def list_duty_requests(
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.list_duty_requests(x_operator)
+
+    @app.get("/duty/requests/{req_id}")
+    def get_duty_request(
+        req_id: int,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.get_duty_request_view(req_id, x_operator)
+
+    @app.post("/duty/requests/{req_id}/signatures")
+    def sign_duty_request(
+        req_id: int,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.sign_duty_request(req_id, x_operator)
+
+    @app.post("/duty/requests/{req_id}/issue")
+    def issue_duty_request(
+        req_id: int,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.issue_duty_request(req_id, x_operator)
+
+    @app.get("/duty/handovers")
+    def list_handovers(
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.list_my_handovers(x_operator)
+
+    @app.post("/duty/handovers")
+    def create_handover(
+        req: HandoverCreateRequest,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.create_handover(req.to_operator, req.chambers,
+                                       req.transfer_op_ids, x_operator)
+
+    @app.get("/duty/handovers/{handover_id}")
+    def get_handover(
+        handover_id: int,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.get_handover_view(handover_id, x_operator)
+
+    @app.post("/duty/handovers/{handover_id}/accept")
+    def accept_handover(
+        handover_id: int,
+        x_operator: Optional[str] = Header(default=None, alias=DUTY_HEADER),
+    ):
+        return service.accept_handover(handover_id, x_operator)
 
     # ---------------- 结算 ----------------
     @app.get("/settlement/flows")

@@ -28,10 +28,11 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 pytest
 ```
 
-共 78 个测试：`tests/test_safety.py` 覆盖纯领域判定，`tests/test_api.py`
+共 124 个测试：`tests/test_safety.py` 覆盖纯领域判定，`tests/test_api.py`
 覆盖 HTTP 全流程、回执幂等/冲突、重启持久化与并发串行化，
 `tests/test_settlement.py` 覆盖点数结算的记账、回收、更正、签收、
-重置与重启边界。
+重置与重启边界，`tests/test_duty.py` 覆盖分闸值守的申请/签署/下发、
+签署失效与重签、交接单整单核对、回执负责人、重启与班次边界。
 
 ## 规则摘要
 
@@ -85,7 +86,14 @@ pytest
 | POST | `/operations/level` | 换水位 `{chamber, action}`，`action` 为 `raise`/`drain` |
 | POST | `/operations/move` | 移船 `{src, dst, boat_id}`，位置 `-1`=上游端、`N`=下游端、`0..N-1`=闸 |
 | GET | `/operations/{op_id}` | 查询单条操作（含状态与占用闸室） |
-| POST | `/operations/{op_id}/receipt` | 人工回执 `{result}`，`result` 为 `success`/`failure` |
+| POST | `/operations/{op_id}/receipt` | 人工回执 `{result}`，`result` 为 `success`/`failure`；值守班次须带 `X-Operator` 且为指令负责人 |
+| GET | `/duty/status` | 值守班次：当前值守、各闸值守员、未决指令及回执负责人 |
+| POST | `/duty/requests` | 值守班次：提交操作申请（固定内容，不占闸不预留水） |
+| GET | `/duty/requests`、`/duty/requests/{id}` | 核对申请与逐闸有效签署 |
+| POST | `/duty/requests/{id}/signatures` | 所涉闸当前值守员分别签署 |
+| POST | `/duty/requests/{id}/issue` | 请求下发；原下发人重发取回原指令编号 |
+| GET | `/duty/handovers`、`/duty/handovers/{id}` | 核对待接收/已提出的交接单 |
+| POST | `/duty/handovers`、`/duty/handovers/{id}/accept` | 提出/确认交接单，整单核对、整单生效 |
 | GET | `/settlement/flows` | 查流水，可选 `payer`、`unbilled=true`、`shift_id` |
 | POST | `/settlement/corrections` | 更正某次升水的付款方 `{request_id, raise_op_id, expected_payer, correct_payer}` |
 | GET | `/settlement/bills` | 查账单，可选 `payer` |
@@ -148,6 +156,121 @@ curl -X POST localhost:8000/operations/$OP/receipt \
 # 4. 任何时候查看确认态/未决/可下发/可否接纳
 curl -s localhost:8000/status | python3 -m json.tool
 ```
+
+## 分闸值守（中途换人）
+
+演练环境直接提供**已确认的调用人身份**：所有值守接口与启用班次的回执都
+通过请求头 `X-Operator: <值守员标识>` 传入，服务不新建账号系统，只核对该
+标识是否为本班次开班登记的值守员。
+
+### 启用与开班登记
+
+`/shift/setup` 增加三个字段（`duty_enabled` 缺省 `false`，原有班次不受
+影响，继续走直接下发接口）：
+
+```jsonc
+{
+  // ...原有班次配置...,
+  "duty_enabled": true,
+  "operators": ["alice", "bob", "carol"],   // 本班次登记的值守员，不可为空/重复
+  "chamber_operators": ["alice", "bob"]      // 每闸指定一人；一人可值守多闸
+}
+```
+
+- 未启用值守的班次：值守接口返回 409，`/operations/level`、`/operations/move`
+  与无身份回执完全按原方式工作。
+- 启用值守的班次：原直接下发接口返回 409，必须走「申请 → 签署 → 下发」。
+
+### 申请、签署与下发
+
+所涉闸室口径与操作占闸口径一致（`safety.op_locks`）：换水位/入闸/出闸
+只看端闸，跨闸移船看源、目的两闸。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/duty/requests` | 提交固定内容申请 `{kind, ...}`，见下 |
+| GET | `/duty/requests` | 本班次全部申请及有效签署核对 |
+| GET | `/duty/requests/{req_id}` | 单份申请（含逐闸签署有效性） |
+| POST | `/duty/requests/{req_id}/signatures` | 当前值守员对自己负责的所涉闸签署 |
+| POST | `/duty/requests/{req_id}/issue` | 当前负责任一所涉闸的值守员请求下发 |
+| GET | `/duty/status` | 当前值守、各闸值守员、未决指令及回执负责人 |
+| GET | `/duty/handovers` | 本人待接收（`incoming`）与提出（`outgoing`）的交接单 |
+| POST | `/duty/handovers` | 交班员提出交接单 |
+| GET | `/duty/handovers/{id}` | 核对单份交接单 |
+| POST | `/duty/handovers/{id}/accept` | 指定接班员确认，整单生效 |
+
+申请体（提交后内容固定，两类字段不可混带）：
+
+```jsonc
+// 换水位
+{"kind": "level", "chamber": 0, "action": "raise"}   // action: raise/drain
+// 移船（位置约定同 /operations/move）
+{"kind": "move", "src": -1, "dst": 0, "boat_id": 1}
+```
+
+规则要点：
+
+- **分别签署**：所涉各闸当前值守员各自调用签署接口；一次调用签署该人
+  当前负责的全部所涉闸。不负责任何所涉闸返回 403；重复签署幂等。
+- **签署只代表签署人当时负责的闸室**：服务按「每闸最新签署人 == 该闸
+  当前值守员」逐闸判定有效性。闸室交接后旧签署自动失效、接回也需重签；
+  未交接闸室的签署继续有效。申请视图的 `signature_validity` 逐闸给出
+  `signed_by`、`current_guardian` 与 `valid`，`signature_history` 保留
+  全部历史签署可追溯。
+- **申请和签署不占闸、不预留水**：未下发前确认态与未决集合都不变化。
+- **下发决定**：请求人当前须负责至少一所涉闸（403）；每所涉闸都有当时
+  仍有效的签署（否则 409 并列出 `unsigned` 与 `re_sign_needed`）；再叠加
+  原有全部准入条件（本地前置、闸室独占、水量预留、全分支可完成性）。
+- **一个申请最多一条实际指令**：下发后申请转为 `issued`。本班次内**原
+  下发人**重送同一申请的下发请求，取回原 `op_id`（`effect=already_issued`，
+  指令已落定也适用）；其他人重送返回 403。
+- **下发人是该指令最初的回执负责人**，记录在指令的 `receipt_owner`。
+
+### 交接单
+
+```
+POST /duty/handovers
+{"to_operator": "bob", "chambers": [0], "transfer_op_ids": [12]}
+```
+
+- 交班员只能交出**自己当前负责**的闸室；接班员必须是本班次登记值守员，
+  且不能是自己。
+- 服务在提案时快照整份清单：所交闸室、**涉及这些闸的全部未决指令及各自
+  回执负责人**（同一条跨闸指令只列一次、始终只有一名负责人），以及交班员
+  选出的随单转交子集。转交项必须是交班员**自己负责**的相关未决指令。
+- 接收时由**指定接班员**确认，服务重新核对整份清单：闸室值守未漂移、
+  未决指令集合及负责人与快照完全一致、转交子集仍合法。任一不符即**整单
+  拒绝**（交接单标记 `rejected`，错误信息列出漂移项），双方重新核对后
+  重新提案。
+- 整单在一个事务内生效：闸室值守归接班员，选中指令的回执负责人一并转走；
+  **未选入转交的指令仍由原负责人处理，即使此人已交出所涉闸室**。
+- 换班不改变已下发指令的占闸、用水预留或结算规则。
+
+### 回执限制
+
+启用值守的班次，`POST /operations/{op_id}/receipt` 必须携带 `X-Operator`，
+且只接受该指令 `receipt_owner` 的回执：缺身份 401、非负责人 403。
+未启用值守的班次回执无需身份，行为与原版一致。
+
+### 状态码约定
+
+| 码 | 含义 |
+| --- | --- |
+| 401 | 启用值守但缺少 `X-Operator` 身份 |
+| 403 | 身份未在本班次登记，或无权对该闸签署/下发/接收/回执 |
+| 404 | 申请/交接单/指令在当前班次不存在 |
+| 409 | 规则冲突（签署失效、准入不满足、交接清单漂移、旧接口被禁等） |
+| 422 | 开班参数或申请体结构不合法 |
+
+### 并发、持久化与班次边界
+
+- 签署、下发、交接、回执与原所有写请求共用服务内同一把 `RLock`，按到达
+  次序串行生效；交接的值守改写与负责人转写在同一 SQLite 事务提交。
+- 值守登记、申请、签署（含历史）、交接单与指令负责人全部落盘，重启后
+  可继续核对、接收交接、用原指令编号回执。
+- 所有值守数据带 `shift_id`：班次重置或重配后，旧班次的申请与交接单在
+  新班次查询为 404，不得在新班次生效；旧班次未决指令随班次结束标记
+  `abandoned`，不可再回执。
 
 ## 目录
 

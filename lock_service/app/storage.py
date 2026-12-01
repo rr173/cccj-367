@@ -90,6 +90,43 @@ CREATE TABLE IF NOT EXISTS settlement_requests (
     params TEXT NOT NULL,
     response TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS duty_assignments (
+    shift_id INTEGER NOT NULL,
+    chamber INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    PRIMARY KEY (shift_id, chamber)
+);
+CREATE TABLE IF NOT EXISTS duty_operators (
+    shift_id INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    PRIMARY KEY (shift_id, operator)
+);
+CREATE TABLE IF NOT EXISTS op_requests (
+    req_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    affected_chambers TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    issued_op_id INTEGER,
+    issued_by TEXT
+);
+CREATE TABLE IF NOT EXISTS op_signatures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    req_id INTEGER NOT NULL,
+    shift_id INTEGER NOT NULL,
+    chamber INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    signed_rowid INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handovers (
+    handover_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id INTEGER NOT NULL,
+    from_operator TEXT NOT NULL,
+    to_operator TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+);
 """
 
 
@@ -113,6 +150,10 @@ class Store:
                 self.conn.execute("PRAGMA table_info(operations)").fetchall()}
         if "shift_id" not in cols:
             self.conn.execute("ALTER TABLE operations ADD COLUMN shift_id INTEGER")
+        if "receipt_owner" not in cols:
+            # 启用分闸值守的班次，每条已下发指令的唯一回执负责人
+            self.conn.execute(
+                "ALTER TABLE operations ADD COLUMN receipt_owner TEXT")
         cols = {r["name"] for r in
                 self.conn.execute("PRAGMA table_info(boats)").fetchall()}
         if "payer" not in cols:
@@ -315,20 +356,24 @@ class Store:
         )
 
     # ---------------- 操作 ----------------
-    def insert_operation(self, payload: dict, shift_id: Optional[int]) -> int:
+    def insert_operation(self, payload: dict, shift_id: Optional[int],
+                         receipt_owner: Optional[str] = None) -> int:
         cur = self.conn.execute(
-            "INSERT INTO operations(payload, status, result, shift_id) "
-            "VALUES (?, 'pending', NULL, ?)",
-            (json.dumps(payload), shift_id),
+            "INSERT INTO operations(payload, status, result, shift_id, "
+            "receipt_owner) VALUES (?, 'pending', NULL, ?, ?)",
+            (json.dumps(payload), shift_id, receipt_owner),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
     @staticmethod
     def _op_row(r: sqlite3.Row) -> dict:
+        keys = r.keys()
         return {"op_id": r["op_id"], **json.loads(r["payload"]),
                 "status": r["status"], "result": r["result"],
-                "shift_id": r["shift_id"]}
+                "shift_id": r["shift_id"],
+                "receipt_owner": r["receipt_owner"]
+                if "receipt_owner" in keys else None}
 
     def list_operations(self, shift_id: Optional[int] = None) -> list[dict]:
         if shift_id is None:
@@ -610,3 +655,210 @@ class Store:
                 "SELECT bill_id FROM bills WHERE payer=? ORDER BY bill_id",
                 (payer,)).fetchall()
         return [self.get_bill(r["bill_id"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 分闸值守
+    # ------------------------------------------------------------------
+    def save_duty_setup(self, shift_id: int, operators: list[str],
+                        chamber_operators: list[str]) -> None:
+        """开班登记值守员并给每闸指定一人（与班次建立同事务语义）。"""
+        with self.tx() as conn:
+            conn.execute("DELETE FROM duty_operators WHERE shift_id=?",
+                         (shift_id,))
+            conn.execute("DELETE FROM duty_assignments WHERE shift_id=?",
+                         (shift_id,))
+            for op in operators:
+                conn.execute(
+                    "INSERT INTO duty_operators(shift_id, operator) "
+                    "VALUES (?, ?)", (shift_id, op))
+            for chamber, op in enumerate(chamber_operators):
+                conn.execute(
+                    "INSERT INTO duty_assignments(shift_id, chamber, operator) "
+                    "VALUES (?, ?, ?)", (shift_id, chamber, op))
+
+    def list_duty_operators(self, shift_id: int) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT operator FROM duty_operators WHERE shift_id=? "
+            "ORDER BY operator", (shift_id,)).fetchall()
+        return [r["operator"] for r in rows]
+
+    def list_duty_assignments(self, shift_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT chamber, operator FROM duty_assignments "
+            "WHERE shift_id=? ORDER BY chamber", (shift_id,)).fetchall()
+        return [{"chamber": r["chamber"], "operator": r["operator"]}
+                for r in rows]
+
+    def get_duty_assignment(self, shift_id: int,
+                            chamber: int) -> Optional[str]:
+        r = self.conn.execute(
+            "SELECT operator FROM duty_assignments WHERE shift_id=? AND "
+            "chamber=?", (shift_id, chamber)).fetchone()
+        return r["operator"] if r is not None else None
+
+    def set_duty_assignment(self, shift_id: int, chamber: int,
+                            operator: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO duty_assignments(shift_id, chamber, "
+            "operator) VALUES (?, ?, ?)", (shift_id, chamber, operator))
+        self.conn.commit()
+
+    # ---------------- 操作申请 ----------------
+    def insert_op_request(self, shift_id: int, payload: dict,
+                          affected: list[int], created_by: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO op_requests(shift_id, payload, affected_chambers, "
+            "status, created_by) VALUES (?, ?, ?, 'open', ?)",
+            (shift_id, json.dumps(payload), json.dumps(affected), created_by))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _req_row(r: sqlite3.Row) -> dict:
+        return {
+            "req_id": r["req_id"],
+            "shift_id": r["shift_id"],
+            "payload": json.loads(r["payload"]),
+            "affected_chambers": json.loads(r["affected_chambers"]),
+            "status": r["status"],
+            "created_by": r["created_by"],
+            "issued_op_id": r["issued_op_id"],
+            "issued_by": r["issued_by"],
+        }
+
+    def get_op_request(self, req_id: int) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM op_requests WHERE req_id=?", (req_id,)).fetchone()
+        return self._req_row(r) if r is not None else None
+
+    def list_op_requests(self, shift_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM op_requests WHERE shift_id=? ORDER BY req_id",
+            (shift_id,)).fetchall()
+        return [self._req_row(r) for r in rows]
+
+    def upsert_signature(self, req_id: int, shift_id: int, chamber: int,
+                         operator: str) -> bool:
+        """登记一条闸室签署，返回是否为该闸当前最新签署。
+
+        同一闸室不同值守员、以及同一值守员交出再接回后的重签，都各写一行
+        并以 signed_rowid 标明先后；有效性判定永远取每闸最新一条。
+        若该值守员已经是此闸的最新签署人，则调用幂等、不新增行。
+        """
+        latest = self.conn.execute(
+            "SELECT operator FROM op_signatures s "
+            "JOIN (SELECT chamber, MAX(signed_rowid) AS max_row "
+            "      FROM op_signatures WHERE req_id=? GROUP BY chamber) m "
+            "ON m.chamber = s.chamber AND m.max_row = s.signed_rowid "
+            "WHERE s.req_id=? AND s.chamber=?",
+            (req_id, req_id, chamber)).fetchone()
+        if latest is not None and latest["operator"] == operator:
+            return False
+        nxt = self.conn.execute(
+            "SELECT COALESCE(MAX(signed_rowid), 0) + 1 AS nxt "
+            "FROM op_signatures WHERE req_id=?", (req_id,)).fetchone()
+        self.conn.execute(
+            "INSERT INTO op_signatures(req_id, shift_id, chamber, operator, "
+            "signed_rowid) VALUES (?, ?, ?, ?, ?)",
+            (req_id, shift_id, chamber, operator, int(nxt["nxt"])))
+        self.conn.commit()
+        return True
+
+    def list_signatures(self, req_id: int) -> list[dict]:
+        """每个闸室只返回最新一条签署（用于有效性判定）。"""
+        rows = self.conn.execute(
+            "SELECT s.chamber AS chamber, s.operator AS operator "
+            "FROM op_signatures s "
+            "JOIN (SELECT chamber, MAX(signed_rowid) AS max_row "
+            "      FROM op_signatures WHERE req_id=? GROUP BY chamber) m "
+            "ON m.chamber = s.chamber AND m.max_row = s.signed_rowid "
+            "WHERE s.req_id=? ORDER BY s.chamber", (req_id, req_id)).fetchall()
+        return [{"chamber": r["chamber"], "operator": r["operator"]}
+                for r in rows]
+
+    def list_all_signatures(self, req_id: int) -> list[dict]:
+        """返回申请的全部签署记录（含被交接覆盖的历史签署，按时间排序）。"""
+        rows = self.conn.execute(
+            "SELECT chamber, operator, signed_rowid FROM op_signatures "
+            "WHERE req_id=? ORDER BY signed_rowid, chamber",
+            (req_id,)).fetchall()
+        return [{"chamber": r["chamber"], "operator": r["operator"],
+                 "signed_rowid": r["signed_rowid"]} for r in rows]
+
+    def insert_operation_and_issue(self, payload: dict, shift_id: int,
+                                   receipt_owner: str, req_id: int,
+                                   issued_by: str) -> int:
+        """指令落盘与申请转已下发在同一事务提交。"""
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO operations(payload, status, result, shift_id, "
+                "receipt_owner) VALUES (?, 'pending', NULL, ?, ?)",
+                (json.dumps(payload), shift_id, receipt_owner))
+            op_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE op_requests SET status='issued', issued_op_id=?, "
+                "issued_by=? WHERE req_id=?", (op_id, issued_by, req_id))
+        return op_id
+
+    def set_operation_owner(self, op_id: int, operator: str) -> None:
+        self.conn.execute(
+            "UPDATE operations SET receipt_owner=? WHERE op_id=?",
+            (operator, op_id))
+        self.conn.commit()
+
+    # ---------------- 交接单 ----------------
+    def insert_handover(self, shift_id: int, from_operator: str,
+                        to_operator: str, snapshot: dict) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO handovers(shift_id, from_operator, to_operator, "
+            "status, snapshot) VALUES (?, ?, ?, 'proposed', ?)",
+            (shift_id, from_operator, to_operator, json.dumps(snapshot)))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _handover_row(r: sqlite3.Row) -> dict:
+        return {
+            "handover_id": r["handover_id"],
+            "shift_id": r["shift_id"],
+            "from_operator": r["from_operator"],
+            "to_operator": r["to_operator"],
+            "status": r["status"],
+            "snapshot": json.loads(r["snapshot"]),
+        }
+
+    def get_handover(self, handover_id: int) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM handovers WHERE handover_id=?",
+            (handover_id,)).fetchone()
+        return self._handover_row(r) if r is not None else None
+
+    def list_handovers(self, shift_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM handovers WHERE shift_id=? ORDER BY handover_id",
+            (shift_id,)).fetchall()
+        return [self._handover_row(r) for r in rows]
+
+    def accept_handover(self, *, shift_id: int, handover_id: int,
+                        chamber_assignments: list[tuple[int, str]],
+                        transferred_owners: list[tuple[int, str]]) -> None:
+        """整单生效：闸室值守与指令回执负责人在同一事务改写。"""
+        with self.tx() as conn:
+            for chamber, operator in chamber_assignments:
+                conn.execute(
+                    "INSERT OR REPLACE INTO duty_assignments(shift_id, "
+                    "chamber, operator) VALUES (?, ?, ?)",
+                    (shift_id, chamber, operator))
+            for op_id, operator in transferred_owners:
+                conn.execute(
+                    "UPDATE operations SET receipt_owner=? WHERE op_id=?",
+                    (operator, op_id))
+            conn.execute(
+                "UPDATE handovers SET status='accepted' WHERE handover_id=?",
+                (handover_id,))
+
+    def reject_handover(self, handover_id: int) -> None:
+        self.conn.execute(
+            "UPDATE handovers SET status='rejected' WHERE handover_id=?",
+            (handover_id,))
+        self.conn.commit()
