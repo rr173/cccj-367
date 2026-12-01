@@ -556,6 +556,11 @@ def test_transferred_operation_owner_moves_with_handover(env):
                      "transfer_op_ids": [op_id]}).json()
     assert h["transfer_op_ids"] == [op_id]
     c.post(f"/duty/handovers/{h['handover_id']}/accept", headers=H("bob"))
+    # 交接生效后值守视图里的负责人缓存也已同步刷新（回执落定前仍未决）
+    st = c.get("/duty/status", headers=H("bob")).json()
+    pending = next(o for o in st["pending_operations"]
+                   if o["op_id"] == op_id)
+    assert pending["receipt_owner"] == "bob"
     # 负责人已转：alice 被拒，bob 可回执
     receipt(c, op_id, "alice", expect=403)
     receipt(c, op_id, "bob")

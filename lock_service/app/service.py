@@ -290,12 +290,18 @@ class Service:
     # 回执
     # ------------------------------------------------------------------
     def receipt(self, op_id: int, result: str,
-                operator: Optional[str] = None) -> dict:
+                operator: Optional[str] = None,
+                system: bool = False) -> dict:
+        """回执生效。
+
+        ``system=True`` 表示由盲演沙盘的回执引擎按剧本代送，跳过值守班次的
+        负责人身份核对；所有确认态校验、失败处理与幂等规则保持不变。
+        """
         with self.lock:
             op = self.store.get_operation(op_id)
             if op is None:
                 raise NotFound("operation not found")
-            if self.duty_enabled:
+            if self.duty_enabled and not system:
                 # 启用值守的班次：回执只接受该指令的负责人提交
                 self._require_operator(operator)
                 if op.get("receipt_owner") != operator:
@@ -806,6 +812,9 @@ class Service:
                 chamber_assignments=[(c, who) for c in chambers],
                 transferred_owners=[(op_id, who)
                                     for op_id in snap["transfer_op_ids"]])
+            # 负责人转写已落库，同步刷新内存中的未决指令缓存
+            for op_id in snap["transfer_op_ids"]:
+                self._refresh_op(op_id)
             return self._handover_view(
                 self.store.get_handover(handover_id))
 
@@ -1103,3 +1112,38 @@ class Service:
             if op is None:
                 raise NotFound("operation not found")
             return {**op, "locks": safety.op_locks(op)}
+
+    # ------------------------------------------------------------------
+    # 盲演冻结：在同一把锁内读取同一现场的全部事实
+    # ------------------------------------------------------------------
+    def freeze_snapshot(self) -> dict:
+        """原子读取当前班次的完整现场，作为盲演考题的冻结内容。
+
+        所有读取在服务的全局顺序锁内完成，因此冻结到的配置、确认水位与
+        水量、船位、两端队列、未决指令与值守分工必然属于同一个现场。
+        """
+        with self.lock:
+            if self.cfg_payload is None:
+                raise Conflict("shift not configured")
+            cfg = self.cfg_payload
+            duty = {
+                "enabled": self.duty_enabled,
+                "operators": (self.store.list_duty_operators(self.shift_id)
+                              if self.duty_enabled else []),
+                "assignments": (self.store.list_duty_assignments(self.shift_id)
+                                if self.duty_enabled else []),
+            }
+            pending = [op for op in self.operations
+                       if op["status"] == "pending"]
+            return {
+                "shift_id": self.shift_id,
+                "config": dict(cfg),
+                "confirmed": {
+                    "levels": list(self.levels),
+                    "water": self.water,
+                },
+                "boats": [dict(b) for b in self.boats],
+                "operations": [dict(op) for op in self.operations],
+                "pending_op_ids": [op["op_id"] for op in pending],
+                "duty": duty,
+            }

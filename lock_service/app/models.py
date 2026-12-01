@@ -149,3 +149,58 @@ class HandoverCreateRequest(BaseModel):
         default_factory=list,
         description="从自己负责的相关未决指令中选出、随本次交接转给对方的指令；"
                     "未选入的仍由原负责人收尾")
+
+
+# ---------------------------------------------------------------------------
+# 盲演沙盘
+# ---------------------------------------------------------------------------
+class PendingReceiptRule(BaseModel):
+    """冻结时未决指令的回执安排：第几拍回执及结果。"""
+    op_id: int
+    receipt_tick: int = Field(gt=0, description="回执拍次，正整数")
+    result: ReceiptResult
+
+
+class DynamicLevelRule(BaseModel):
+    """开场后下发的换水位指令安排，按升降种类与闸号区分。"""
+    kind: Literal["level"]
+    action: Literal["raise", "drain"]
+    chamber: int = Field(ge=0)
+    occurrence: int = Field(gt=0, description="该动作第几次实际下发，正整数")
+    delay: int = Field(gt=0, description="隔几拍回执，正整数")
+    result: ReceiptResult
+
+
+class DynamicMoveRule(BaseModel):
+    """开场后下发的移船指令安排，按起止位置区分。"""
+    kind: Literal["move"]
+    src: int
+    dst: int
+    occurrence: int = Field(gt=0)
+    delay: int = Field(gt=0)
+    result: ReceiptResult
+
+
+class FreezeScript(BaseModel):
+    pending_receipts: list[PendingReceiptRule] = Field(default_factory=list)
+    dynamic_receipts: list[dict] = Field(
+        default_factory=list,
+        description="动态回执安排；kind=level/move，具体字段由服务端按 kind 校验")
+
+
+class FreezeExamRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=MAX_NAME_LEN)
+    script: FreezeScript = Field(default_factory=FreezeScript)
+
+
+class OpenSandboxRequest(BaseModel):
+    exam_id: int
+    name: Optional[str] = Field(default=None, max_length=MAX_NAME_LEN)
+    operators: list[str] = Field(
+        min_length=1,
+        description="允许进入本沙盘的参演身份；启用值守时须来自冻结的登记值守员")
+
+
+class AdvanceRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=200,
+                            description="调用方推进编号；同沙盘同号重送返回原结果")

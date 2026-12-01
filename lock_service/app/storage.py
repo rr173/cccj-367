@@ -127,6 +127,51 @@ CREATE TABLE IF NOT EXISTS handovers (
     status TEXT NOT NULL,
     snapshot TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS exams (
+    exam_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sandboxes (
+    sandbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exam_id INTEGER NOT NULL,
+    name TEXT,
+    db_path TEXT NOT NULL,
+    operators TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+# 沙盘专用附加表（只建在沙盘库中）：拍次、回执排期、计次与推进幂等令牌。
+SANDBOX_META_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sb_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sb_schedule (
+    op_id INTEGER PRIMARY KEY,
+    issue_tick INTEGER NOT NULL,
+    due_tick INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    delivered INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sb_receipts (
+    receipt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id INTEGER NOT NULL,
+    tick INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    effect TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sb_advance_tokens (
+    request_id TEXT PRIMARY KEY,
+    response TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sb_counters (
+    counter_key TEXT PRIMARY KEY,
+    n INTEGER NOT NULL
+);
 """
 
 
@@ -862,3 +907,193 @@ class Store:
             "UPDATE handovers SET status='rejected' WHERE handover_id=?",
             (handover_id,))
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # 显式编号写入（仅用于沙盘从冻结快照恢复现场；正式班次仍走 AUTOINCREMENT）
+    # ------------------------------------------------------------------
+    def insert_boat_with_id(self, boat_id: int, name: Optional[str],
+                            origin: str, direction: str, end_rank: int,
+                            admitted: bool, arrived: bool,
+                            location: Optional[int], payer: str) -> None:
+        self.conn.execute(
+            "INSERT INTO boats(boat_id, name, origin, direction, end_rank, "
+            "admitted, arrived, location, payer) VALUES (?, ?, ?, ?, ?, ?, "
+            "?, ?, ?)",
+            (boat_id, name, origin, direction, end_rank, int(admitted),
+             int(arrived), json.dumps(location), payer),
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES "
+            "('boats', ?)", (boat_id,))
+
+    def insert_operation_with_id(self, op_id: int, payload: dict,
+                                 shift_id: Optional[int],
+                                 receipt_owner: Optional[str],
+                                 status: str = "pending",
+                                 result: Optional[str] = None) -> None:
+        self.conn.execute(
+            "INSERT INTO operations(op_id, payload, status, result, shift_id, "
+            "receipt_owner) VALUES (?, ?, ?, ?, ?, ?)",
+            (op_id, json.dumps(payload), status, result, shift_id,
+             receipt_owner),
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES "
+            "('operations', ?)", (op_id,))
+
+    # ------------------------------------------------------------------
+    # 盲演考题与沙盘目录（正式班次数据与沙盘现场分库存放）
+    # ------------------------------------------------------------------
+    def insert_exam(self, payload: dict, name: Optional[str]) -> int:
+        from datetime import datetime, timezone
+        cur = self.conn.execute(
+            "INSERT INTO exams(name, payload, created_at) VALUES (?, ?, ?)",
+            (name, json.dumps(payload),
+             datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _exam_row(r: sqlite3.Row) -> dict:
+        return {"exam_id": r["exam_id"], "name": r["name"],
+                "created_at": r["created_at"],
+                **json.loads(r["payload"])}
+
+    def get_exam(self, exam_id: int) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM exams WHERE exam_id=?", (exam_id,)).fetchone()
+        return self._exam_row(r) if r is not None else None
+
+    def list_exams(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM exams ORDER BY exam_id").fetchall()
+        return [self._exam_row(r) for r in rows]
+
+    def insert_sandbox(self, exam_id: int, db_path: str,
+                       operators: list[str], name: Optional[str]) -> int:
+        from datetime import datetime, timezone
+        cur = self.conn.execute(
+            "INSERT INTO sandboxes(exam_id, name, db_path, operators, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            (exam_id, name, db_path, json.dumps(operators),
+             datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _sandbox_row(r: sqlite3.Row) -> dict:
+        return {"sandbox_id": r["sandbox_id"], "exam_id": r["exam_id"],
+                "name": r["name"], "db_path": r["db_path"],
+                "operators": json.loads(r["operators"]),
+                "created_at": r["created_at"]}
+
+    def get_sandbox(self, sandbox_id: int) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM sandboxes WHERE sandbox_id=?",
+            (sandbox_id,)).fetchone()
+        return self._sandbox_row(r) if r is not None else None
+
+    def list_sandboxes(self, exam_id: Optional[int] = None) -> list[dict]:
+        if exam_id is None:
+            rows = self.conn.execute(
+                "SELECT * FROM sandboxes ORDER BY sandbox_id").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM sandboxes WHERE exam_id=? ORDER BY sandbox_id",
+                (exam_id,)).fetchall()
+        return [self._sandbox_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 沙盘元数据（调用方为沙盘库的 Store）
+    # ------------------------------------------------------------------
+    def init_sandbox_meta(self, exam_id: int, sandbox_id: int) -> None:
+        self.conn.executescript(SANDBOX_META_SCHEMA)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sb_meta(key, value) VALUES "
+            "('exam_id', ?), ('sandbox_id', ?), ('tick', '0')",
+            (str(exam_id), str(sandbox_id)))
+        self.conn.commit()
+
+    def get_sb_meta(self, key: str) -> Optional[str]:
+        r = self.conn.execute(
+            "SELECT value FROM sb_meta WHERE key=?", (key,)).fetchone()
+        return r["value"] if r is not None else None
+
+    def set_sb_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sb_meta(key, value) VALUES (?, ?)",
+            (key, value))
+        self.conn.commit()
+
+    def get_sb_tick(self) -> int:
+        return int(self.get_sb_meta("tick") or 0)
+
+    def set_sb_tick(self, tick: int) -> None:
+        self.set_sb_meta("tick", str(tick))
+
+    def insert_sb_schedule(self, op_id: int, issue_tick: int, due_tick: int,
+                           result: str) -> None:
+        self.conn.execute(
+            "INSERT INTO sb_schedule(op_id, issue_tick, due_tick, result, "
+            "delivered) VALUES (?, ?, ?, ?, 0)",
+            (op_id, issue_tick, due_tick, result))
+        self.conn.commit()
+
+    def list_sb_schedule(self, delivered: Optional[bool] = None) -> list[dict]:
+        sql = "SELECT * FROM sb_schedule"
+        if delivered is not None:
+            sql += f" WHERE delivered={1 if delivered else 0}"
+        sql += " ORDER BY op_id"
+        rows = self.conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def due_sb_schedule(self, tick: int) -> list[dict]:
+        """本拍应到的未送达回执，按指令下发先后（op_id 单调）排序。"""
+        rows = self.conn.execute(
+            "SELECT * FROM sb_schedule WHERE due_tick<=? AND delivered=0 "
+            "ORDER BY op_id", (tick,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_sb_delivered(self, op_id: int) -> None:
+        self.conn.execute(
+            "UPDATE sb_schedule SET delivered=1 WHERE op_id=?", (op_id,))
+
+    def insert_sb_receipt(self, op_id: int, tick: int, result: str,
+                          effect: str, detail: dict) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO sb_receipts(op_id, tick, result, effect, detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (op_id, tick, result, effect, json.dumps(detail)))
+        return int(cur.lastrowid)
+
+    def list_sb_receipts(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM sb_receipts ORDER BY receipt_id").fetchall()
+        out = []
+        for r in rows:
+            out.append({**dict(r), "detail": json.loads(r["detail"])})
+        return out
+
+    def record_advance_token(self, request_id: str, response: dict) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sb_advance_tokens(request_id, response) "
+            "VALUES (?, ?)", (request_id, json.dumps(response)))
+        self.conn.commit()
+
+    def get_advance_token(self, request_id: str) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT response FROM sb_advance_tokens WHERE request_id=?",
+            (request_id,)).fetchone()
+        return json.loads(r["response"]) if r is not None else None
+
+    def inc_sb_counter(self, counter_key: str) -> int:
+        r = self.conn.execute(
+            "SELECT n FROM sb_counters WHERE counter_key=?",
+            (counter_key,)).fetchone()
+        nxt = (int(r["n"]) + 1) if r is not None else 1
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sb_counters(counter_key, n) VALUES "
+            "(?, ?)", (counter_key, nxt))
+        return nxt
